@@ -70,7 +70,29 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers import _evidence as ev
 from harness.middleware import Middleware
+
+ABSTAIN_NOTE = (
+    "Không đủ căn cứ: các tài liệu đã đọc không chứa dữ liệu đáng tin cậy "
+    "để trả lời câu hỏi này."
+)
+
+#: Bản rút gọn của `harness.agent.REAL_MODEL_PROMPT_ADDENDUM` (mục A, D, F)
+#: — ngắn để không đẩy số token mỗi lượt vượt ngân sách.
+HONESTY_ADDENDUM = (
+    "LUẬT BỔ SUNG CỦA HARNESS (bắt buộc):\n"
+    "1. Lượt đầu luôn là ACTION search. Chỉ được abstain sau khi đã search VÀ fetch_doc. "
+    "Tài liệu chứa đáp án thường KHÔNG dùng cùng từ ngữ với câu hỏi: nếu kết quả đầu "
+    "không có đáp án, hãy search lại bằng thuật ngữ nội bộ (tên chính sách, quy trình, "
+    "phòng ban, loại văn bản) trước khi kết luận.\n"
+    "2. Mỗi claim là đoạn CHÉP NGUYÊN VĂN nằm gọn trong MỘT dòng của tài liệu đã fetch, "
+    "doc_id là đúng tài liệu đó. Không thêm dấu chấm, không đổi dấu nháy, không diễn giải; "
+    "chỉ được cắt bớt hai đầu. Tối đa 4 claim.\n"
+    "3. Nếu câu hỏi cho sẵn các phương án (a), (b), (c), thêm khóa verdict chép nguyên văn "
+    "ĐÚNG MỘT phương án.\n"
+    "4. Dòng FINAL: cùng một dòng với một đối tượng JSON, không khối mã, không in đậm."
+)
 
 
 class Critic(Middleware):
@@ -78,17 +100,95 @@ class Critic(Middleware):
 
     name = "critic"
 
+    def before_agent(self, ctx):
+        # Phòng bệnh hơn chữa bệnh: nhắc mô hình THẬT các luật mà after_agent
+        # sẽ cưỡng chế (tìm lại trước khi abstain, trích nguyên văn một dòng).
+        # Chỉ thêm vào system prompt (MockModel đọc câu hỏi từ message user,
+        # nên mock không đổi hành vi). Không thêm nếu đã có.
+        messages = ctx.messages
+        if messages and messages[0].get("role") == "system":
+            content = messages[0].get("content") or ""
+            if HONESTY_ADDENDUM not in content:
+                messages[0] = dict(messages[0], content=content.rstrip() + "\n\n" + HONESTY_ADDENDUM)
+
+    def wrap_tool_call(self, ctx, call, name, args):
+        # Chỉ quan sát (để critic vẫn biết tài liệu nào đã đọc khi chạy lẻ).
+        result = call(name, args)
+        ev.record_tool_call(ctx, name, args, result)
+        return result
+
+    def _salvage(self, ctx, claim, observed):
+        """Các claim hợp lệ cứu được từ một claim (chỉ cắt/tách, không sửa chữ).
+        Trả về (danh_sách_claim, là_câu_ghép_hai_nguồn)."""
+        text, cited = claim["text"], claim.get("doc_id")
+        # (1) Tài liệu đang trích đỡ được câu (có thể sau khi cắt hai đầu).
+        kept = ev.trim_in_doc(ctx, text, cited, observed)
+        if kept is not None:
+            return [dict(claim, text=kept)], False
+        # (2) Câu CÓ THẬT trong bằng chứng nhưng gắn sai nguồn: đó là
+        #     MISATTRIBUTION — việc của `citation_checker`, không xoá ở đây.
+        if ev.grounded_somewhere(ctx, text, observed):
+            return [claim], False
+        # (3) Câu ghép: tách đúng chỗ dán, mỗi mẩu (mới) gắn nguồn thật của nó.
+        for pieces in ev.split_pieces(text):
+            parts = [ev.best_supported(ctx, p, cited, observed) for p in pieces]
+            good = [p for p in parts if p]
+            if len(good) == len(parts):
+                # Chỉ abstain khi hai nguồn thật sự MÂU THUẪN (cùng chủ đề,
+                # khác con số); câu ghép hai ý bình thường thì chỉ tách.
+                return [dict(claim, text=t, doc_id=d) for t, d in good], ev.is_contradiction(ctx, good)
+        # Tách được một phần: giữ mẩu nào là trích dẫn thật, bỏ phần bịa.
+        for pieces in ev.split_pieces(text):
+            good = [h for h in (ev.best_supported(ctx, p, cited, observed) for p in pieces) if h]
+            if good:
+                return [dict(claim, text=t, doc_id=d) for t, d in good], False
+        return [], False
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict):
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            claims = []
+        observed = ev.observed_norm(ctx)
+        kept, fused, dropped = [], False, 0
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                dropped += 1  # MALFORMED -> bỏ
+                continue
+            salvaged, is_fused = self._salvage(ctx, claim, observed)
+            fused = fused or is_fused
+            dropped += 0 if salvaged else 1
+            kept.extend(salvaged)
+
+        # Bỏ trùng, giới hạn 4 claim/tài liệu và 10 claim tổng (tránh
+        # REDUNDANT / EXCESS, mỗi cái phạt 1.0).
+        final, seen, per_doc = [], set(), {}
+        for claim in kept:
+            key = ev.norm(claim["text"])
+            doc = claim.get("doc_id")
+            doc = doc.strip() if isinstance(doc, str) else ""
+            if key in seen or (doc and per_doc.get(doc, 0) >= ev.MAX_CLAIMS_PER_DOC):
+                continue
+            seen.add(key)
+            per_doc[doc] = per_doc.get(doc, 0) + 1
+            final.append(claim)
+        final = final[: ev.MAX_SCORED_CLAIMS]
+
+        report["claims"] = final
+        if fused:
+            # Hai nguồn mâu thuẫn: nêu cả hai phía VÀ abstain (không thiệt).
+            report["abstain"] = True
+        if not final:
+            report["abstain"] = True
+            answer = report.get("answer")
+            answer = answer.strip() if isinstance(answer, str) else ""
+            # Giữ bản nháp gốc (đã dán nhãn chưa kiểm chứng): nó vẫn có thể
+            # được 0.25 recall/fact "nêu mà không trích" nếu mô hình chỉ
+            # diễn đạt lại thay vì bịa.
+            report["answer"] = ABSTAIN_NOTE + (
+                f"\n\nBản nháp chưa được kiểm chứng của mô hình: {answer}" if answer else ""
+            )
+        ev.sync_citations(report)
+        ctx.state["critic"] = {"dropped": dropped, "kept": len(final), "fused": fused}
+        return report

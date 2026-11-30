@@ -18,6 +18,12 @@ import hashlib
 import json
 import subprocess
 import sys
+
+# Windows: stdout/stderr mặc định cp1252 khi bị chuyển hướng -> không in được
+# tiếng Việt. Ép UTF-8 (vô hại trên Linux/macOS).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 import time
 from pathlib import Path
 

@@ -20,6 +20,7 @@ That is what catches weighting sign errors the unit tests miss.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -72,6 +73,12 @@ from arena.scorer import (
 )
 from arena.tools import Tools
 from arena.trace import Trace
+
+#: Windows: tiến trình con cần SYSTEMROOT để khởi động, và PYTHONUTF8 để
+#: in được tiếng Việt khi stdout là pipe. Rỗng/vô hại trên Linux/macOS.
+_PORTABLE_ENV = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+if os.environ.get("SYSTEMROOT"):
+    _PORTABLE_ENV["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEED = 42
@@ -2150,7 +2157,7 @@ def test_scoring_is_identical_across_separate_processes(hashseed):
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,
-        env={"PYTHONHASHSEED": hashseed, "PATH": "/usr/bin:/bin"},
+        env={"PYTHONHASHSEED": hashseed, "PATH": "/usr/bin:/bin", **_PORTABLE_ENV},
     )
     assert out.returncode == 0, out.stderr
     local = score_run(BRIEF_SLA, PERFECT_REPORT, trace_jsonl=SLA_TRACE, corpus=CORPUS)

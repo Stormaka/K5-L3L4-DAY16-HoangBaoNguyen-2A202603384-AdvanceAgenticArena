@@ -61,12 +61,14 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from arena.model import is_degraded  # noqa: F401  (dùng trong phần TODO)
+import json
+
+from arena.model import is_degraded
 
 from harness.middleware import Middleware
 
 #: Tổng số lần thử, tính cả lần đầu.
-DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_MAX_ATTEMPTS = 4
 
 #: Số lượt để dành cho `submit` mà agent vẫn còn phải gọi.
 DEFAULT_RESERVE = 1
@@ -77,25 +79,79 @@ class Retry(Middleware):
 
     name = "retry"
 
+    #: Công cụ chỉ đọc, kết quả tất định -> gọi trùng thì dùng lại bản sạch.
+    CACHEABLE = ("search", "fetch_doc")
+
     def __init__(
         self,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         reserve: int = DEFAULT_RESERVE,
+        use_cache: bool = True,
     ) -> None:
         self.max_attempts = max(1, int(max_attempts))
         self.reserve = max(0, int(reserve))
+        self.use_cache = bool(use_cache)
 
     def wrap_tool_call(self, ctx, call, name, args):
+        key = self._key(name, args)
+        cache = ctx.state.setdefault("retry_cache", {})
+        if self.use_cache and key is not None and key in cache:
+            # Đã có bản SẠCH từ một lượt gọi thật trước đó (đã nằm trên
+            # trace): trả lại nó, không tốn thêm lượt công cụ nào.
+            ctx.state["retry_cache_hits"] = ctx.state.get("retry_cache_hits", 0) + 1
+            return cache[key]
+
         result = call(name, args)
-        # TODO (§7): khoảng 8-12 dòng.
-        #  1. Trong khi số lần đã thử < self.max_attempts VÀ kết quả còn
-        #     hỏng — tức `(not result.ok) or is_degraded(result.content)` —
-        #     thì gọi lại `call(name, args)` với ĐÚNG name/args cũ.
-        #  2. DỪNG THỬ LẠI khi ngân sách đã cạn: nếu
-        #     `ctx.max_tool_calls` khác None và
-        #     `ctx.tools.calls >= ctx.max_tool_calls - self.reserve`
-        #     thì đừng gọi thêm lượt nào nữa (xem phần cảnh báo ở trên).
-        #  3. Trả về kết quả cuối cùng (kể cả khi vẫn hỏng: agent phải
-        #     nhìn thấy sự thật, đừng bịa nội dung thay nó).
-        #  4. Ghi số lần đã thử vào ctx.state để gỡ lỗi.
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        best, attempts = result, 1
+        while attempts < self.max_attempts and self._bad(result):
+            if self._spent(ctx) or not self._retryable(result):
+                break
+            result = call(name, args)  # đúng name/args cũ, chỉ số lượt gọi mới
+            attempts += 1
+            if self._rank(result) > self._rank(best):
+                best = result
+        if attempts > 1:
+            ctx.state["retry_extra_calls"] = ctx.state.get("retry_extra_calls", 0) + attempts - 1
+        if self._bad(best):
+            ctx.state["retry_gave_up"] = ctx.state.get("retry_gave_up", 0) + 1
+        elif key is not None:
+            cache[key] = best
+        # Kết quả TỐT NHẤT trong các lần thử (bản bị cắt còn hơn timeout),
+        # kể cả khi vẫn hỏng: agent phải thấy sự thật, không bịa nội dung.
+        return best
+
+    def _key(self, name, args):
+        if name not in self.CACHEABLE or not isinstance(args, dict):
+            return None
+        try:
+            return name + "|" + json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _rank(cls, result) -> tuple:
+        if result is None or not hasattr(result, "ok"):
+            return (-1, 0, 0)
+        content = result.content if isinstance(result.content, str) else ""
+        clean = not cls._bad(result)
+        useful = bool(result.ok) and "[NOISE:" not in content
+        return (int(clean), int(useful), len(content) if useful else 0)
+
+    @staticmethod
+    def _bad(result) -> bool:
+        if result is None or not hasattr(result, "ok"):
+            return False
+        content = result.content if isinstance(result.content, str) else ""
+        return (not result.ok) or is_degraded(content)
+
+    @staticmethod
+    def _retryable(result) -> bool:
+        # Lỗi do budget_policy chặn hoặc lỗi xác định (doc không tồn tại,
+        # tool lạ) thì gọi lại vẫn hỏng y hệt: chỉ tốn ngân sách.
+        error = getattr(result, "error", None) or ""
+        deterministic = ("budget exhausted", "unknown tool", "doc not found:", "invalid expression:")
+        return not any(marker in error for marker in deterministic)
+
+    def _spent(self, ctx) -> bool:
+        limit = ctx.max_tool_calls
+        return limit is not None and ctx.tools.calls >= limit - self.reserve

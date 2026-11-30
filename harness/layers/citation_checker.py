@@ -59,6 +59,7 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers import _evidence as ev
 from harness.middleware import Middleware
 
 
@@ -67,17 +68,37 @@ class CitationChecker(Middleware):
 
     name = "citation_checker"
 
+    def wrap_tool_call(self, ctx, call, name, args):
+        # Chỉ quan sát: ghi lại tài liệu nào đã được truy xuất (như scorer),
+        # để chỉ gắn lại vào tài liệu lượt chạy đã đọc (tránh UNRETRIEVED).
+        result = call(name, args)
+        ev.record_tool_call(ctx, name, args, result)
+        return result
+
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict) or ctx.corpus is None:
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+        observed = ev.observed_norm(ctx)
+        fixed = 0
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                continue
+            cited = claim.get("doc_id")
+            cited = cited.strip() if isinstance(cited, str) else ""
+            retrieved = ev.retrieved_ids(ctx)
+            if cited in retrieved and ev.doc_supports(ctx, cited, claim["text"]):
+                continue  # trích dẫn đã đúng
+            # Tìm nguồn thật trong các tài liệu đã đọc. Text giữ nguyên, hoặc
+            # chỉ CẮT hai đầu (`**"câu."**` -> `câu`) — chuỗi con vẫn là chữ
+            # mô hình; không bao giờ thêm/sửa ký tự.
+            hit = ev.best_supported(ctx, claim["text"], cited, observed)
+            if hit and (hit[1] != cited or hit[0] != claim["text"]):
+                claim["text"], claim["doc_id"] = hit
+                fixed += 1
+            # Không tìm được -> để `critic` xử lý (cắt/tách hoặc xoá).
+        ctx.state["citation_checker_fixed"] = fixed
+        ev.sync_citations(report)
+        return report

@@ -680,7 +680,7 @@ def _as_text(value) -> str:
 def _as_k(value) -> int:
     try:
         k = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # vd. "k": 1e999 / inf
         return 5
     return max(1, min(MAX_SEARCH_K, k))
 

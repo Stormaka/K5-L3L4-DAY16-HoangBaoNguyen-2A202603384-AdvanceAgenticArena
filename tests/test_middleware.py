@@ -19,6 +19,7 @@ Four things have to hold or the lab does not work:
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import subprocess
 import sys
@@ -51,6 +52,12 @@ from tests.fixtures_briefs import (
     TRAP_BRIEFS,
     run,
 )
+
+#: Windows: tiến trình con cần SYSTEMROOT để khởi động, và PYTHONUTF8 để
+#: in được tiếng Việt khi stdout là pipe. Rỗng/vô hại trên Linux/macOS.
+_PORTABLE_ENV = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+if os.environ.get("SYSTEMROOT"):
+    _PORTABLE_ENV["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEED = 42
@@ -815,7 +822,7 @@ def _digest(hash_seed: str, brief: dict) -> str:
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
-        env={"PYTHONHASHSEED": hash_seed, "PATH": "/usr/bin:/bin"},
+        env={"PYTHONHASHSEED": hash_seed, "PATH": "/usr/bin:/bin", **_PORTABLE_ENV},
         cwd=str(REPO_ROOT),
         timeout=120,
     )

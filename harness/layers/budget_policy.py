@@ -77,6 +77,13 @@ NUDGE = (
     f"không gọi thêm công cụ nào nữa. {FINALIZE_SENTINEL}"
 )
 
+#: Thêm vào trước NUDGE khi mô hình đã cố gọi công cụ sau khi hết ngân sách.
+ESCALATED_NUDGE = (
+    "CẢNH BÁO: đã từ chối {n} lượt gọi công cụ vì hết ngân sách. Mọi ACTION "
+    "tiếp theo đều sẽ bị từ chối. Lượt trả lời này BẮT BUỘC là dòng FINAL "
+    "với đối tượng JSON, dùng các tài liệu đã đọc."
+)
+
 
 class BudgetPolicy(Middleware):
     """Ép mô hình chốt FINAL ngay khi ngân sách công cụ đã tiêu hết."""
@@ -87,23 +94,32 @@ class BudgetPolicy(Middleware):
         self.reserve = max(0, int(reserve))
 
     def _spent(self, ctx) -> bool:
-        # TODO (§3): 2 dòng — "ngân sách đã cạn đến phần dự trữ chưa?"
-        #  limit = ctx.max_tool_calls; None nghĩa là brief không đặt ngân
-        #  sách -> chưa bao giờ cạn. Ngược lại:
-        #  ctx.tools.calls >= limit - self.reserve
-        return False
+        limit = ctx.max_tool_calls
+        return limit is not None and ctx.tools.calls >= limit - self.reserve
 
     def before_model(self, ctx, messages):
-        # TODO (§3): khoảng 4-6 dòng.
-        #  1. Nếu chưa cạn (`not self._spent(ctx)`) -> trả messages nguyên vẹn.
-        #  2. Ngược lại: trả về messages + [{"role": "user", "content": NUDGE}]
-        return messages  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not self._spent(ctx):
+            return messages
+        ctx.state["budget_nudges"] = ctx.state.get("budget_nudges", 0) + 1
+        blocked = ctx.state.get("budget_blocked", 0)
+        nudge = NUDGE
+        if blocked:
+            # Mô hình (thật) phớt lờ lời nhắc và vẫn gọi công cụ: mỗi lượt
+            # gọi model thừa tốn token. Nhắc mạnh dần, vẫn kèm sentinel.
+            nudge = ESCALATED_NUDGE.format(n=blocked) + " " + NUDGE
+        # Danh sách MỚI: lời nhắc chỉ có hiệu lực trong lượt này.
+        return messages + [{"role": "user", "content": nudge}]
 
     def wrap_tool_call(self, ctx, call, name, args):
-        # TODO (§3): khoảng 4-6 dòng.
-        #  1. Nếu chưa cạn -> `return call(name, args)` như bình thường.
-        #  2. Nếu đã cạn -> ĐỪNG gọi `call(...)`, trả về
-        #     ToolResult(ok=False, content="", error="<lý do>").
-        #     Không calling through chính là cách một lớp middleware
-        #     "chặn" một hành động — xem harness/middleware.py.
-        return call(name, args)  # <- mặc định KHÔNG LÀM GÌ
+        if not self._spent(ctx):
+            return call(name, args)
+        # Chặn: không gọi xuống dưới. Không raise — agent phải sống để chốt FINAL.
+        ctx.state["budget_blocked"] = ctx.state.get("budget_blocked", 0) + 1
+        return ToolResult(
+            ok=False,
+            content="",
+            error=(
+                "budget exhausted: đã hết ngân sách công cụ, hãy trả lời FINAL "
+                f"ngay bằng bằng chứng đang có. {FINALIZE_SENTINEL}"
+            ),
+        )

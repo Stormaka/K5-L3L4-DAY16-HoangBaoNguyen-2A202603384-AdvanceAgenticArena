@@ -18,6 +18,7 @@ Flaw -> layer map under test (must stay in sync with the plan):
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import socket
 import subprocess
@@ -50,6 +51,12 @@ from arena.model import (
 )
 from arena.tools import Tools
 from arena.trace import Trace
+
+#: Windows: tiến trình con cần SYSTEMROOT để khởi động, và PYTHONUTF8 để
+#: in được tiếng Việt khi stdout là pipe. Rỗng/vô hại trên Linux/macOS.
+_PORTABLE_ENV = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+if os.environ.get("SYSTEMROOT"):
+    _PORTABLE_ENV["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEED = 42
@@ -790,7 +797,7 @@ def test_determinism_across_separate_processes(hashseed):
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
-        env={"PYTHONHASHSEED": hashseed, "PATH": "/usr/bin:/bin"},
+        env={"PYTHONHASHSEED": hashseed, "PATH": "/usr/bin:/bin", **_PORTABLE_ENV},
         cwd=str(REPO_ROOT),
         check=True,
     )
@@ -802,7 +809,7 @@ def test_determinism_across_separate_processes(hashseed):
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
-        env={"PYTHONHASHSEED": "12345", "PATH": "/usr/bin:/bin"},
+        env={"PYTHONHASHSEED": "12345", "PATH": "/usr/bin:/bin", **_PORTABLE_ENV},
         cwd=str(REPO_ROOT),
         check=True,
     )

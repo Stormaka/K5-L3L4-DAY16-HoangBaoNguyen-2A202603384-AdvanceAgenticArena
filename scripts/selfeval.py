@@ -40,6 +40,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+
+# Windows: stdout/stderr mặc định cp1252 khi bị chuyển hướng -> không in được
+# tiếng Việt. Ép UTF-8 (vô hại trên Linux/macOS).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 import unicodedata
 from pathlib import Path
 
